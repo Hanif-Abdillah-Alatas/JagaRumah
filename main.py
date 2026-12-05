@@ -5,6 +5,7 @@ from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 from threading import Lock
+from starlette.middleware.gzip import GZipMiddleware
 from ultralytics import YOLO
 import urllib.request
 import cv2
@@ -12,8 +13,11 @@ import cv2
 app = FastAPI(
     title="JagaRumah API",
     description="Backend sistem keamanan rumah berbasis IoT dan AI",
-    version="2.0.0"
+    version="2.1.0"
 )
+
+# Kompres respons HTML/JSON berukuran minimal 500 byte.
+app.add_middleware(GZipMiddleware, minimum_size=500)
 
 UPLOAD_DIR = Path("uploads")
 UPLOAD_DIR.mkdir(exist_ok=True)
@@ -23,6 +27,8 @@ CAMERA_URL = "http://192.168.184.44/capture"
 CAMERA_TIMEOUT = 15
 
 MAX_EVENTS = 100
+DASHBOARD_EVENT_LIMIT = 50
+
 events = []
 
 model = None
@@ -48,7 +54,6 @@ def get_model():
                 )
 
             model = YOLO(str(MODEL_PATH))
-
             print("Model YOLO berhasil dimuat")
             print("Kelas model:", model.names)
 
@@ -63,11 +68,7 @@ def capture_camera():
         headers={"Connection": "close"}
     )
 
-    with urllib.request.urlopen(
-        request,
-        timeout=CAMERA_TIMEOUT
-    ) as response:
-
+    with urllib.request.urlopen(request, timeout=CAMERA_TIMEOUT) as response:
         content_type = response.headers.get("Content-Type", "")
 
         if "image/jpeg" not in content_type.lower():
@@ -80,11 +81,9 @@ def capture_camera():
 
     filename = f"{uuid4().hex}.jpg"
     filepath = UPLOAD_DIR / filename
-
     filepath.write_bytes(image_data)
 
     print("Foto tersimpan:", filename)
-
     return filename
 
 
@@ -106,7 +105,6 @@ def detect_objects(image_path):
         for box in result.boxes:
             class_id = int(box.cls[0].item())
             confidence = float(box.conf[0].item())
-
             class_name = result.names[class_id]
 
             coordinates = [
@@ -122,7 +120,6 @@ def detect_objects(image_path):
             })
 
     annotated_image = result.plot()
-
     annotated_filename = f"{uuid4().hex}_detected.jpg"
     annotated_path = UPLOAD_DIR / annotated_filename
 
@@ -153,7 +150,6 @@ def process_camera_and_ai(event_id):
         })
 
         print("Memulai deteksi AI...")
-
         detections, annotated_filename = detect_objects(image_path)
 
         update_event(event_id, {
@@ -168,10 +164,7 @@ def process_camera_and_ai(event_id):
         print("Jumlah objek:", len(detections))
 
         for detection in detections:
-            print(
-                detection["class"],
-                detection["confidence"]
-            )
+            print(detection["class"], detection["confidence"])
 
     except Exception as e:
         print("Proses kamera/AI gagal:", str(e))
@@ -194,7 +187,10 @@ def process_camera_and_ai(event_id):
 
 @app.get("/", response_class=HTMLResponse)
 def dashboard():
-    return DASHBOARD_HTML
+    return HTMLResponse(
+        content=DASHBOARD_HTML,
+        headers={"Cache-Control": "no-cache"}
+    )
 
 
 @app.get("/api/health")
@@ -209,7 +205,11 @@ def health():
 @app.get("/api/dashboard")
 def dashboard_data():
     with events_lock:
-        current_events = [dict(item) for item in events]
+        # Salin hanya event terbaru yang dibutuhkan dashboard.
+        current_events = [
+            dict(item) for item in events[:DASHBOARD_EVENT_LIMIT]
+        ]
+        total_events = len(events)
 
     danger_count = sum(
         1 for item in current_events
@@ -218,7 +218,7 @@ def dashboard_data():
 
     return {
         "status": "online",
-        "total_events": len(current_events),
+        "total_events": total_events,
         "danger_events": danger_count,
         "latest_event": current_events[0] if current_events else None,
         "events": current_events
@@ -264,10 +264,7 @@ def receive_event(
         del events[MAX_EVENTS:]
 
     if is_danger:
-        background_tasks.add_task(
-            process_camera_and_ai,
-            event_id
-        )
+        background_tasks.add_task(process_camera_and_ai, event_id)
 
     print("Event berhasil diterima")
     print("=====================================")
@@ -297,7 +294,6 @@ async def upload_image(file: UploadFile = File(...)):
 
     filename = f"{uuid4().hex}.jpg"
     filepath = UPLOAD_DIR / filename
-
     filepath.write_bytes(content)
 
     return {
@@ -323,9 +319,13 @@ def get_image(filename: str):
             detail="Image not found"
         )
 
+    # Nama file berbasis UUID; file yang sama tidak berubah.
     return FileResponse(
         filepath,
-        media_type="image/jpeg"
+        media_type="image/jpeg",
+        headers={
+            "Cache-Control": "public, max-age=86400, immutable"
+        }
     )
 
 
@@ -336,548 +336,245 @@ DASHBOARD_HTML = r"""
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>JagaRumah Dashboard</title>
-
 <style>
-* {
-    margin: 0;
-    padding: 0;
-    box-sizing: border-box;
-}
-
-body {
-    font-family: Arial, sans-serif;
-    background: #0f172a;
-    color: #e2e8f0;
-}
-
-.container {
-    max-width: 1200px;
-    margin: auto;
-    padding: 30px 20px;
-}
-
-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-bottom: 30px;
-    gap: 15px;
-}
-
-.logo {
-    font-size: 25px;
-    font-weight: bold;
-    color: #38bdf8;
-}
-
-.subtitle {
-    color: #94a3b8;
-    font-size: 13px;
-    margin-top: 6px;
-}
-
-.connection {
-    background: #064e3b;
-    color: #6ee7b7;
-    padding: 10px 15px;
-    border-radius: 20px;
-    font-size: 13px;
-}
-
-.grid {
-    display: grid;
-    grid-template-columns: repeat(2, 1fr);
-    gap: 18px;
-    margin-bottom: 20px;
-}
-
-.card {
-    background: #1e293b;
-    border: 1px solid #334155;
-    border-radius: 12px;
-    padding: 22px;
-}
-
-.card-title {
-    color: #94a3b8;
-    font-size: 14px;
-    margin-bottom: 14px;
-}
-
-.number {
-    font-size: 32px;
-    font-weight: bold;
-}
-
-.safe {
-    color: #34d399;
-}
-
-.danger {
-    color: #fb7185;
-}
-
-.status-box {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 15px;
-}
-
-.status-label {
-    font-size: 25px;
-    font-weight: bold;
-}
-
-.status-description {
-    color: #94a3b8;
-    font-size: 13px;
-    margin-top: 7px;
-}
-
-.badge {
-    padding: 8px 13px;
-    border-radius: 20px;
-    font-size: 12px;
-    font-weight: bold;
-    display: inline-block;
-}
-
-.badge-safe {
-    background: #064e3b;
-    color: #6ee7b7;
-}
-
-.badge-danger {
-    background: #7f1d1d;
-    color: #fda4af;
-}
-
-.badge-neutral {
-    background: #334155;
-    color: #cbd5e1;
-}
-
-.section-title {
-    font-size: 18px;
-    margin-bottom: 18px;
-}
-
-.table-wrapper {
-    overflow-x: auto;
-}
-
-table {
-    width: 100%;
-    border-collapse: collapse;
-    min-width: 400px;
-}
-
-th, td {
-    padding: 14px 12px;
-    text-align: left;
-    border-bottom: 1px solid #334155;
-    font-size: 13px;
-}
-
-th {
-    color: #94a3b8;
-    font-weight: normal;
-}
-
-.image-container {
-    margin-top: 20px;
-}
-
-.latest-image {
-    width: 100%;
-    max-height: 420px;
-    object-fit: contain;
-    background: #0f172a;
-    border-radius: 10px;
-    margin-top: 15px;
-}
-
-.no-image {
-    background: #0f172a;
-    border: 1px dashed #475569;
-    border-radius: 10px;
-    padding: 55px 15px;
-    text-align: center;
-    color: #94a3b8;
-    margin-top: 15px;
-}
-
-.ai-info {
-    margin-top: 20px;
-    padding: 15px;
-    background: #0f172a;
-    border-radius: 10px;
-}
-
-.ai-status {
-    font-size: 13px;
-    color: #38bdf8;
-    margin-bottom: 15px;
-}
-
-footer {
-    text-align: center;
-    color: #64748b;
-    font-size: 12px;
-    margin-top: 30px;
-}
-
-@media (max-width: 650px) {
-    .container {
-        padding: 20px 14px;
-    }
-
-    header {
-        align-items: flex-start;
-        flex-direction: column;
-    }
-
-    .grid {
-        grid-template-columns: 1fr;
-    }
-
-    .status-label {
-        font-size: 21px;
-    }
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:Arial,sans-serif;background:#0f172a;color:#e2e8f0}
+.container{max-width:1200px;margin:auto;padding:30px 20px}
+header{display:flex;justify-content:space-between;align-items:center;margin-bottom:30px;gap:15px}
+.logo{font-size:25px;font-weight:bold;color:#38bdf8}
+.subtitle{color:#94a3b8;font-size:13px;margin-top:6px}
+.connection{background:#064e3b;color:#6ee7b7;padding:10px 15px;border-radius:20px;font-size:13px}
+.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:18px;margin-bottom:20px}
+.card{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:22px}
+.card-title{color:#94a3b8;font-size:14px;margin-bottom:14px}
+.number{font-size:32px;font-weight:bold}
+.safe{color:#34d399}.danger{color:#fb7185}
+.status-box{display:flex;justify-content:space-between;align-items:center;gap:15px}
+.status-label{font-size:25px;font-weight:bold}
+.status-description{color:#94a3b8;font-size:13px;margin-top:7px}
+.badge{padding:8px 13px;border-radius:20px;font-size:12px;font-weight:bold;display:inline-block}
+.badge-safe{background:#064e3b;color:#6ee7b7}
+.badge-danger{background:#7f1d1d;color:#fda4af}
+.badge-neutral{background:#334155;color:#cbd5e1}
+.section-title{font-size:18px;margin-bottom:18px}
+.table-wrapper{overflow-x:auto}
+table{width:100%;border-collapse:collapse;min-width:400px}
+th,td{padding:14px 12px;text-align:left;border-bottom:1px solid #334155;font-size:13px}
+th{color:#94a3b8;font-weight:normal}
+.image-container{margin-top:20px}
+.latest-image{width:100%;max-height:420px;object-fit:contain;background:#0f172a;border-radius:10px;margin-top:15px}
+.no-image{background:#0f172a;border:1px dashed #475569;border-radius:10px;padding:55px 15px;text-align:center;color:#94a3b8;margin-top:15px}
+.ai-info{margin-top:20px;padding:15px;background:#0f172a;border-radius:10px}
+.ai-status{font-size:13px;color:#38bdf8;margin-bottom:15px}
+footer{text-align:center;color:#64748b;font-size:12px;margin-top:30px}
+@media(max-width:650px){
+.container{padding:20px 14px}
+header{align-items:flex-start;flex-direction:column}
+.grid{grid-template-columns:1fr}
+.status-label{font-size:21px}
 }
 </style>
 </head>
-
 <body>
 <div class="container">
-
 <header>
-    <div>
-        <div class="logo">JAGARUMAH</div>
-        <div class="subtitle">IoT Home Security Monitoring System</div>
-    </div>
-
-    <div class="connection" id="connection">
-        Menghubungkan...
-    </div>
+<div>
+<div class="logo">JAGARUMAH</div>
+<div class="subtitle">IoT Home Security Monitoring System</div>
+</div>
+<div class="connection" id="connection">Menghubungkan...</div>
 </header>
 
 <div class="grid">
-    <div class="card">
-        <div class="card-title">Total Aktivitas</div>
-        <div class="number" id="totalEvents">0</div>
-    </div>
-
-    <div class="card">
-        <div class="card-title">Deteksi Bahaya</div>
-        <div class="number danger" id="dangerEvents">0</div>
-    </div>
+<div class="card">
+<div class="card-title">Total Aktivitas</div>
+<div class="number" id="totalEvents">0</div>
+</div>
+<div class="card">
+<div class="card-title">Deteksi Bahaya</div>
+<div class="number danger" id="dangerEvents">0</div>
+</div>
 </div>
 
 <div class="card" style="margin-bottom:20px">
-    <div class="status-box">
-        <div>
-            <div class="card-title">Status Keamanan Rumah</div>
-
-            <div class="status-label safe" id="securityStatus">
-                AMAN
-            </div>
-
-            <div class="status-description" id="securityDescription">
-                Belum ada gangguan terdeteksi
-            </div>
-        </div>
-
-        <div class="badge badge-safe" id="securityBadge">
-            NORMAL
-        </div>
-    </div>
+<div class="status-box">
+<div>
+<div class="card-title">Status Keamanan Rumah</div>
+<div class="status-label safe" id="securityStatus">AMAN</div>
+<div class="status-description" id="securityDescription">Belum ada gangguan terdeteksi</div>
+</div>
+<div class="badge badge-safe" id="securityBadge">NORMAL</div>
+</div>
 </div>
 
 <div class="card" style="margin-bottom:20px">
-    <div class="section-title">Riwayat Aktivitas</div>
-
-    <div class="table-wrapper">
-        <table>
-            <thead>
-                <tr>
-                    <th>Waktu</th>
-                    <th>Perangkat</th>
-                    <th>Aktivitas</th>
-                    <th>Status</th>
-                    <th>Kamera</th>
-                    <th>AI</th>
-                </tr>
-            </thead>
-
-            <tbody id="eventTable">
-                <tr>
-                    <td colspan="6">Belum ada aktivitas</td>
-                </tr>
-            </tbody>
-        </table>
-    </div>
+<div class="section-title">Riwayat Aktivitas</div>
+<div class="table-wrapper">
+<table>
+<thead><tr><th>Waktu</th><th>Perangkat</th><th>Aktivitas</th><th>Status</th><th>Kamera</th><th>AI</th></tr></thead>
+<tbody id="eventTable"><tr><td colspan="6">Belum ada aktivitas</td></tr></tbody>
+</table>
+</div>
 </div>
 
 <div class="card image-container">
-    <div class="section-title">Foto dan Hasil Deteksi AI</div>
-
-    <div id="imageArea">
-        <div class="no-image">
-            Belum ada foto yang diterima
-        </div>
-    </div>
+<div class="section-title">Foto dan Hasil Deteksi AI</div>
+<div id="imageArea"><div class="no-image">Belum ada foto yang diterima</div></div>
 </div>
 
 <footer>
-    JagaRumah IoT Security System &copy; 2026
-    <br><br>
-    Pembaruan terakhir: <span id="lastUpdate">-</span>
+JagaRumah IoT Security System &copy; 2026<br><br>
+Pembaruan terakhir: <span id="lastUpdate">-</span>
 </footer>
-
 </div>
 
 <script>
-function escapeHTML(value) {
-    return String(value ?? "").replace(/[&<>"']/g, function(char) {
-        return {
-            "&": "&amp;",
-            "<": "&lt;",
-            ">": "&gt;",
-            '"': "&quot;",
-            "'": "&#39;"
-        }[char];
-    });
+function escapeHTML(value){
+return String(value??"").replace(/[&<>"']/g,char=>({
+"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"
+}[char]));
 }
 
-function formatTime(value) {
-    if (!value) return "-";
-
-    return new Date(value).toLocaleString("id-ID", {
-        dateStyle: "short",
-        timeStyle: "medium"
-    });
+function formatTime(value){
+if(!value)return "-";
+return new Date(value).toLocaleString("id-ID",{
+dateStyle:"short",timeStyle:"medium"
+});
 }
 
-async function loadDashboard() {
-    try {
-        const response = await fetch("/api/dashboard");
+function renderImage(latestImage){
+const imageArea=document.getElementById("imageArea");
 
-        if (!response.ok) {
-            throw new Error("API tidak tersedia");
-        }
+if(!latestImage){
+imageArea.dataset.renderKey="";
+imageArea.innerHTML='<div class="no-image">Belum ada foto yang diterima</div>';
+return;
+}
 
-        const data = await response.json();
+const displayImage=latestImage.annotated_url||latestImage.image_url;
+const renderKey=[
+displayImage,
+latestImage.ai_status,
+latestImage.detection_count,
+JSON.stringify(latestImage.detections||[]),
+latestImage.ai_error||""
+].join("|");
 
-        document.getElementById("connection").textContent =
-            "● System Online";
+// Jangan bangun ulang elemen gambar jika data foto dan AI tidak berubah.
+if(imageArea.dataset.renderKey===renderKey)return;
+imageArea.dataset.renderKey=renderKey;
 
-        document.getElementById("totalEvents").textContent =
-            data.total_events;
+let detectionHTML="";
+if(latestImage.ai_status==="completed"){
+if(latestImage.detections&&latestImage.detections.length){
+detectionHTML=latestImage.detections.map(item=>`
+<tr><td>${escapeHTML(item.class)}</td>
+<td>${(item.confidence*100).toFixed(1)}%</td></tr>
+`).join("");
+}else{
+detectionHTML='<tr><td colspan="2">Tidak ada objek terdeteksi</td></tr>';
+}
+}
 
-        document.getElementById("dangerEvents").textContent =
-            data.danger_events;
+let aiStatus="Menunggu pemrosesan";
+if(latestImage.ai_status==="processing")aiStatus="AI sedang menganalisis foto...";
+else if(latestImage.ai_status==="completed")aiStatus="Analisis selesai";
+else if(latestImage.ai_status==="failed")aiStatus="Analisis gagal";
 
-        const latest = data.latest_event;
-        const status = document.getElementById("securityStatus");
-        const badge = document.getElementById("securityBadge");
-        const description = document.getElementById("securityDescription");
+imageArea.innerHTML=`
+<div class="subtitle">${escapeHTML(formatTime(latestImage.timestamp))}</div>
+<img class="latest-image" src="${escapeHTML(displayImage)}" alt="Foto hasil deteksi JagaRumah">
+<div class="ai-info">
+<div class="card-title">Status Analisis AI</div>
+<div class="ai-status">${escapeHTML(aiStatus)}</div>
+${latestImage.ai_status==="completed"?`
+<div class="card-title">Hasil Deteksi Objek</div>
+<div class="table-wrapper">
+<table><thead><tr><th>Objek</th><th>Confidence</th></tr></thead>
+<tbody>${detectionHTML}</tbody></table>
+</div>
+<div class="subtitle">Total objek terdeteksi: ${latestImage.detection_count}</div>
+`:""}
+${latestImage.ai_status==="failed"?`
+<div class="subtitle">${escapeHTML(latestImage.ai_error||"Terjadi kesalahan")}</div>
+`:""}
+<div style="margin-top:15px">
+<a href="${escapeHTML(latestImage.image_url)}" target="_blank" rel="noopener" style="color:#38bdf8">Lihat foto asli</a>
+</div>
+</div>`;
+}
 
-        if (latest && latest.event === "LASER_INTERRUPTED") {
-            status.textContent = "BAHAYA";
-            status.className = "status-label danger";
+async function loadDashboard(){
+try{
+const response=await fetch("/api/dashboard",{cache:"no-store"});
+if(!response.ok)throw new Error("API tidak tersedia");
 
-            badge.textContent = "LASER TERPUTUS";
-            badge.className = "badge badge-danger";
+const data=await response.json();
 
-            description.textContent =
-                "Gangguan terdeteksi pada " +
-                formatTime(latest.timestamp);
+document.getElementById("connection").textContent="● System Online";
+document.getElementById("totalEvents").textContent=data.total_events;
+document.getElementById("dangerEvents").textContent=data.danger_events;
 
-        } else {
-            status.textContent = "AMAN";
-            status.className = "status-label safe";
+const latest=data.latest_event;
+const status=document.getElementById("securityStatus");
+const badge=document.getElementById("securityBadge");
+const description=document.getElementById("securityDescription");
 
-            badge.textContent = "NORMAL";
-            badge.className = "badge badge-safe";
+if(latest&&latest.event==="LASER_INTERRUPTED"){
+status.textContent="BAHAYA";
+status.className="status-label danger";
+badge.textContent="LASER TERPUTUS";
+badge.className="badge badge-danger";
+description.textContent="Gangguan terdeteksi pada "+formatTime(latest.timestamp);
+}else{
+status.textContent="AMAN";
+status.className="status-label safe";
+badge.textContent="NORMAL";
+badge.className="badge badge-safe";
+description.textContent="Tidak ada gangguan laser pada aktivitas terakhir";
+}
 
-            description.textContent =
-                "Tidak ada gangguan laser pada aktivitas terakhir";
-        }
+const table=document.getElementById("eventTable");
+if(!data.events.length){
+table.innerHTML='<tr><td colspan="6">Belum ada aktivitas</td></tr>';
+}else{
+table.innerHTML=data.events.map(event=>{
+const danger=event.event==="LASER_INTERRUPTED";
+const eventName=danger?"Laser Terputus":
+event.event==="LASER_RESTORED"?"Laser Kembali Normal":event.event;
+const camera=event.camera_status==="success"?"Berhasil":
+event.camera_status==="failed"?"Gagal":
+event.camera_status==="pending"?"Memproses":"-";
+const ai=event.ai_status==="completed"?"Selesai":
+event.ai_status==="processing"?"Memproses":
+event.ai_status==="failed"?"Gagal":
+event.ai_status==="waiting"?"Menunggu":"-";
 
-        const table = document.getElementById("eventTable");
+return `<tr>
+<td>${escapeHTML(formatTime(event.timestamp))}</td>
+<td>${escapeHTML(event.device_id)}</td>
+<td>${escapeHTML(eventName)}</td>
+<td><span class="badge ${danger?"badge-danger":"badge-safe"}">${escapeHTML(event.status)}</span></td>
+<td>${escapeHTML(camera)}</td>
+<td>${escapeHTML(ai)}</td>
+</tr>`;
+}).join("");
+}
 
-        if (data.events.length === 0) {
-            table.innerHTML =
-                '<tr><td colspan="6">Belum ada aktivitas</td></tr>';
+const latestImage=data.events.find(event=>event.image_url);
+renderImage(latestImage);
 
-        } else {
-            table.innerHTML = data.events.map(event => {
-                const danger = event.event === "LASER_INTERRUPTED";
-
-                const eventName = danger
-                    ? "Laser Terputus"
-                    : event.event === "LASER_RESTORED"
-                    ? "Laser Kembali Normal"
-                    : event.event;
-
-                const camera = event.camera_status === "success"
-                    ? "Berhasil"
-                    : event.camera_status === "failed"
-                    ? "Gagal"
-                    : event.camera_status === "pending"
-                    ? "Memproses"
-                    : "-";
-
-                const ai = event.ai_status === "completed"
-                    ? "Selesai"
-                    : event.ai_status === "processing"
-                    ? "Memproses"
-                    : event.ai_status === "failed"
-                    ? "Gagal"
-                    : event.ai_status === "waiting"
-                    ? "Menunggu"
-                    : "-";
-
-                return `
-                    <tr>
-                        <td>${escapeHTML(formatTime(event.timestamp))}</td>
-                        <td>${escapeHTML(event.device_id)}</td>
-                        <td>${escapeHTML(eventName)}</td>
-                        <td>
-                            <span class="badge ${
-                                danger ? "badge-danger" : "badge-safe"
-                            }">
-                                ${escapeHTML(event.status)}
-                            </span>
-                        </td>
-                        <td>${escapeHTML(camera)}</td>
-                        <td>${escapeHTML(ai)}</td>
-                    </tr>
-                `;
-            }).join("");
-        }
-
-        const latestImage = data.events.find(event => event.image_url);
-        const imageArea = document.getElementById("imageArea");
-
-        if (latestImage) {
-            const displayImage =
-                latestImage.annotated_url || latestImage.image_url;
-
-            let detectionHTML = "";
-
-            if (latestImage.ai_status === "completed") {
-                if (latestImage.detections.length > 0) {
-                    detectionHTML = latestImage.detections.map(item => `
-                        <tr>
-                            <td>${escapeHTML(item.class)}</td>
-                            <td>${(item.confidence * 100).toFixed(1)}%</td>
-                        </tr>
-                    `).join("");
-
-                } else {
-                    detectionHTML = `
-                        <tr>
-                            <td colspan="2">Tidak ada objek terdeteksi</td>
-                        </tr>
-                    `;
-                }
-            }
-
-            let aiStatus = "Menunggu pemrosesan";
-
-            if (latestImage.ai_status === "processing") {
-                aiStatus = "AI sedang menganalisis foto...";
-            } else if (latestImage.ai_status === "completed") {
-                aiStatus = "Analisis selesai";
-            } else if (latestImage.ai_status === "failed") {
-                aiStatus = "Analisis gagal";
-            }
-
-            imageArea.innerHTML = `
-                <div class="subtitle">
-                    ${escapeHTML(formatTime(latestImage.timestamp))}
-                </div>
-
-                <img class="latest-image"
-                     src="${escapeHTML(displayImage)}"
-                     alt="Foto hasil deteksi JagaRumah">
-
-                <div class="ai-info">
-                    <div class="card-title">Status Analisis AI</div>
-                    <div class="ai-status">
-                        ${escapeHTML(aiStatus)}
-                    </div>
-
-                    ${
-                        latestImage.ai_status === "completed" ? `
-                            <div class="card-title">Hasil Deteksi Objek</div>
-
-                            <div class="table-wrapper">
-                                <table>
-                                    <thead>
-                                        <tr>
-                                            <th>Objek</th>
-                                            <th>Confidence</th>
-                                        </tr>
-                                    </thead>
-
-                                    <tbody>
-                                        ${detectionHTML}
-                                    </tbody>
-                                </table>
-                            </div>
-
-                            <div class="subtitle">
-                                Total objek terdeteksi:
-                                ${latestImage.detection_count}
-                            </div>
-                        ` : ""
-                    }
-
-                    ${
-                        latestImage.ai_status === "failed" ? `
-                            <div class="subtitle">
-                                ${escapeHTML(latestImage.ai_error || "Terjadi kesalahan")}
-                            </div>
-                        ` : ""
-                    }
-
-                    <div style="margin-top:15px">
-                        <a href="${escapeHTML(latestImage.image_url)}"
-                           target="_blank"
-                           style="color:#38bdf8">
-                            Lihat foto asli
-                        </a>
-                    </div>
-                </div>
-            `;
-
-        } else {
-            imageArea.innerHTML = `
-                <div class="no-image">
-                    Belum ada foto yang diterima
-                </div>
-            `;
-        }
-
-        document.getElementById("lastUpdate").textContent =
-            new Date().toLocaleTimeString("id-ID");
-
-    } catch (error) {
-        document.getElementById("connection").textContent =
-            "● System Offline";
-
-        console.error("Dashboard error:", error);
-    }
+document.getElementById("lastUpdate").textContent=
+new Date().toLocaleTimeString("id-ID");
+}catch(error){
+document.getElementById("connection").textContent="● System Offline";
+console.error("Dashboard error:",error);
+}
 }
 
 loadDashboard();
-setInterval(loadDashboard, 3000);
+setInterval(loadDashboard,5000);
 </script>
-
 </body>
 </html>
 """
